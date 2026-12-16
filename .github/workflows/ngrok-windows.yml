@@ -1,4 +1,5 @@
 name: "ngrok SSH tunnel (Windows)"
+run-name: "ngrok SSH tunnel (${{ inputs.run-on }})"
 
 on:
   workflow_dispatch:
@@ -6,77 +7,51 @@ on:
       run-on:
         description: 'Windows runner image to use'
         required: true
-        default: 'windows-2022'
+        default: 'windows-2025'
         type: choice
         options:
-        - windows-2022
         - windows-2025
+        - windows-2022
+        - windows-11-arm
+      minutes:
+        description: 'Minutes to keep the tunnel open (at most 350)'
+        required: true
+        default: 120
+        type: number
+
+permissions:
+  contents: read
 
 jobs:
   ngrok_ssh_tunnel:
-    runs-on: ${{ github.event.inputs.run-on }}
+    runs-on: ${{ inputs.run-on }}
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - name: Install/Enable SSH server
-        run: |
-          $osVersion = (Get-CimInstance Win32_OperatingSystem).Caption
-          Write-Host "Operating System: $osVersion"
-
-          if ($osVersion -like "*2025*") {
-            Write-Host "=== Windows Server 2025 detected - OpenSSH is pre-installed ==="
-
-            # On Windows Server 2025, OpenSSH is pre-installed but not enabled
-            # Start and enable the SSH service
-            Start-Service sshd
-            Set-Service -Name sshd -StartupType 'Automatic'
-
-            Write-Host "SSH service started and set to automatic startup"
-          }
-          else {
-            Write-Host "=== Windows Server 2022 or earlier - Installing OpenSSH via Chocolatey ==="
-
-            # On Windows Server 2022 and earlier, use Chocolatey
-            choco install -y openssh -params '"/SSHServerFeature /KeyBasedAuthenticationFeature"'
-          }
-        shell: powershell
-
-      - name: Configure Windows Firewall for SSH
-        run: |
-          # Create firewall rule to allow inbound SSH on port 22
-          New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' `
-            -DisplayName 'OpenSSH Server (sshd)' `
-            -Enabled True `
-            -Direction Inbound `
-            -Protocol TCP `
-            -Action Allow `
-            -LocalPort 22 `
-            -Profile Any -ErrorAction SilentlyContinue
-
-          # Verify the firewall rule was created
-          Write-Host "=== Firewall Rule ==="
-          Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' | Select-Object Name, Enabled, Direction, Action
-
-          # Verify sshd is running
-          Write-Host "`n=== SSHD Service Status ==="
-          Get-Service sshd
-
-          # Check what's listening on port 22
-          Write-Host "`n=== Listening on Port 22 ==="
-          netstat -an | Select-String ":22 "
-
-          Write-Host "`n=== SSH server is ready ==="
-        shell: powershell
+      - name: Set up sshd
+        run: ./setup_sshd.ps1
+        shell: pwsh
+        env:
+          SSH_PUBLIC_KEY: ${{ secrets.NGROK_SSH_PUBLIC_KEY }}
 
       - name: Start SSH via ngrok
-        run: |
-          echo 'C:\msys64\usr\bin' >> $GITHUB_PATH
-          ./start_ngrok_tunnel.sh
+        run: ./start_ngrok_tunnel.sh
         env:
-          NGROK_TOKEN: ${{ secrets.NGROK_TOKEN }}
-          USER_PASS: ${{ secrets.NGROK_PASS }}
-        shell: bash
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_TOKEN }}
 
-      - name: Keep tunnel alive for 24 hours
-        run: sleep 86400
-        shell: bash
+      - name: Publish the ssh command for connect.sh
+        uses: actions/upload-artifact@v7
+        with:
+          name: tunnel
+          path: ngrok-agent/tunnel.txt
+          retention-days: 1
+
+      - name: Keep tunnel open
+        run: ./keep_open.sh
+        env:
+          MINUTES: ${{ inputs.minutes }}
