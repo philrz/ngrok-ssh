@@ -1,4 +1,5 @@
 name: "ngrok SSH tunnel (macOS)"
+run-name: "ngrok SSH tunnel (${{ inputs.run-on }})"
 
 on:
   workflow_dispatch:
@@ -6,26 +7,48 @@ on:
       run-on:
         description: 'macOS runner image to use'
         required: true
-        default: 'macos-15'
+        default: 'macos-26'
         type: choice
         options:
-        - macos-15
-        - macos-15-intel
-        - macos-14
-        - macos-26-intel
         - macos-26
+        - macos-15
+        - macos-26-intel
+        - macos-15-intel
+      minutes:
+        description: 'Minutes to keep the tunnel open (at most 350)'
+        required: true
+        default: 120
+        type: number
+
+permissions:
+  contents: read
 
 jobs:
   ngrok_ssh_tunnel:
-    runs-on: ${{ github.event.inputs.run-on }}
+    runs-on: ${{ inputs.run-on }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up sshd
+        run: ./setup_sshd.sh
+        env:
+          SSH_PUBLIC_KEY: ${{ secrets.NGROK_SSH_PUBLIC_KEY }}
+
       - name: Start SSH via ngrok
         run: ./start_ngrok_tunnel.sh
         env:
-          NGROK_TOKEN: ${{ secrets.NGROK_TOKEN }}
-          SSH_PUBLIC_KEY: ${{ secrets.NGROK_SSH_PUBLIC_KEY }}
-        shell: bash
-      - name: Keep tunnel alive for 24 hours
-        run: sleep 86400
-        shell: bash
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_TOKEN }}
+
+      - name: Publish the ssh command for connect.sh
+        uses: actions/upload-artifact@v7
+        with:
+          name: tunnel
+          path: ngrok-agent/tunnel.txt
+          retention-days: 1
+
+      - name: Keep tunnel open
+        run: ./keep_open.sh
+        env:
+          MINUTES: ${{ inputs.minutes }}

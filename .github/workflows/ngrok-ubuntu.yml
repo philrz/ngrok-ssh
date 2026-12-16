@@ -1,4 +1,5 @@
 name: "ngrok SSH tunnel (Ubuntu)"
+run-name: "ngrok SSH tunnel (${{ inputs.run-on }})"
 
 on:
   workflow_dispatch:
@@ -9,46 +10,47 @@ on:
         default: 'ubuntu-24.04'
         type: choice
         options:
+        - ubuntu-26.04
         - ubuntu-24.04
         - ubuntu-22.04
+        - ubuntu-26.04-arm
+        - ubuntu-24.04-arm
+        - ubuntu-22.04-arm
+      minutes:
+        description: 'Minutes to keep the tunnel open (at most 350)'
+        required: true
+        default: 120
+        type: number
+
+permissions:
+  contents: read
 
 jobs:
   ngrok_ssh_tunnel:
-    runs-on: ${{ github.event.inputs.run-on }}
+    runs-on: ${{ inputs.run-on }}
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      # Install SSH and disable socket activation (works for both 22.04 and 24.04)
-      - name: Install and configure SSH server
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y openssh-server
-
-          # Configure SSH for better performance
-          echo "UseDNS no" | sudo tee -a /etc/ssh/sshd_config
-          echo "GSSAPIAuthentication no" | sudo tee -a /etc/ssh/sshd_config
-
-          # CRITICAL FIX: Disable socket activation
-          # This fix works for BOTH Ubuntu 22.04 (if it has OpenSSH 9.x) AND Ubuntu 24.04
-          # Socket activation doesn't work with ngrok TCP tunnels
-          sudo systemctl disable --now ssh.socket 2>/dev/null || true
-          sudo systemctl enable --now ssh.service
-
-          # Verify SSH is running and listening on port 22
-          echo "=== SSH Status ==="
-          sudo systemctl status ssh.service --no-pager
-          echo ""
-          echo "=== Listening on port 22 ==="
-          sudo ss -tlnp | grep :22
-        shell: bash
+      - name: Set up sshd
+        run: ./setup_sshd.sh
+        env:
+          SSH_PUBLIC_KEY: ${{ secrets.NGROK_SSH_PUBLIC_KEY }}
 
       - name: Start SSH via ngrok
         run: ./start_ngrok_tunnel.sh
         env:
-          NGROK_TOKEN: ${{ secrets.NGROK_TOKEN }}
-          SSH_PUBLIC_KEY: ${{ secrets.NGROK_SSH_PUBLIC_KEY }}
-        shell: bash
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_TOKEN }}
 
-      - name: Keep tunnel alive for 24 hours
-        run: sleep 86400
-        shell: bash
+      - name: Publish the ssh command for connect.sh
+        uses: actions/upload-artifact@v7
+        with:
+          name: tunnel
+          path: ngrok-agent/tunnel.txt
+          retention-days: 1
+
+      - name: Keep tunnel open
+        run: ./keep_open.sh
+        env:
+          MINUTES: ${{ inputs.minutes }}

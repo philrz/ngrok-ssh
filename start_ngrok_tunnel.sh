@@ -1,72 +1,97 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Download the ngrok agent, open a TCP tunnel to this runner's port 22, and
+# print the ssh command for it. Runs on the Linux, macOS and Windows runners
+# (on Windows, in the Git Bash that Actions uses for "shell: bash").
+set -euo pipefail
 
-USER=$(whoami)
-UNPACK="unzip -o"
+: "${NGROK_AUTHTOKEN:?Set the NGROK_TOKEN repository secret}"
 
-if [[ -z "$NGROK_TOKEN" ]]; then
-  echo "Please set 'NGROK_TOKEN'"
+case "$RUNNER_OS/$RUNNER_ARCH" in
+  Linux/X64)     pkg=linux-amd64.tgz ;;
+  Linux/ARM64)   pkg=linux-arm64.tgz ;;
+  macOS/X64)     pkg=darwin-amd64.zip ;;
+  macOS/ARM64)   pkg=darwin-arm64.zip ;;
+  Windows/X64)   pkg=windows-amd64.zip ;;
+  Windows/ARM64) pkg=windows-arm64.zip ;;
+  *)
+    echo "::error::No ngrok agent for $RUNNER_OS/$RUNNER_ARCH"
+    exit 1
+    ;;
+esac
+
+# Not a hidden directory, since upload-artifact skips those.
+mkdir -p ngrok-agent
+cd ngrok-agent
+curl -fsSL --retry 3 -o "ngrok-$pkg" "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-$pkg"
+case "$pkg" in
+  *.tgz)
+    tar xzf "ngrok-$pkg"
+    ;;
+  windows-*)
+    # Git Bash on the Windows runners has no unzip.
+    pwsh -NoProfile -Command "Expand-Archive -Force -Path 'ngrok-$pkg' -DestinationPath ."
+    ;;
+  *)
+    unzip -oq "ngrok-$pkg"
+    ;;
+esac
+./ngrok version
+
+# The agent reads NGROK_AUTHTOKEN from the environment, and keeps running after
+# this step ends.
+rm -f ngrok.log
+./ngrok tcp 22 --log ngrok.log > /dev/null 2>&1 &
+pid=$!
+
+url=
+for _ in $(seq 30); do
+  sleep 1
+  url=$(grep -o 'url=tcp://[^ ]*' ngrok.log 2> /dev/null | head -1 | sed 's/^url=tcp:\/\///') || true
+  if [[ -n "$url" ]] || ! kill -0 "$pid" 2> /dev/null; then
+    break
+  fi
+done
+if [[ -z "$url" ]]; then
+  echo "::error::ngrok didn't open a tunnel (see its log below)"
+  cat ngrok.log || true
   exit 1
 fi
 
-echo "### Prep for remote login and install ngrok ###"
+host=${url%:*}
+port=${url##*:}
+user=$(whoami)
+cmd="ssh -i ~/.ssh/ngrok -p $port $user@$host"
 
-case $(uname) in
-    Darwin)
-        PKG="https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-darwin-amd64.zip"
-        ;;
-    Linux)
-        # By default, the Actions runner user lacks a .ssh directory and also
-        # has a home directory with permissions 777, and sshd will refuse to
-        # allow an incoming connection in that state.
-        chmod 755 "$HOME"
-        mkdir "$HOME"/.ssh
-        PKG="https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz"
-        UNPACK="tar xzvf"
-        ;;
-    *_NT-*)
-        # I wasn't able to get remote login working on Windows using the public key
-        # approach we do below on macOS/Linux, so we settle for having to enter a
-        # password.
-        if [[ -z "$USER_PASS" ]]; then
-            echo "Please set 'USER_PASS' for user: $USER"
-            exit 1
-        fi
-        net user "$USER" "$USER_PASS"
-        PKG="https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip"
-        exe=.exe
-        ;;
-esac
+hostkey=
+for f in /etc/ssh/ssh_host_ed25519_key.pub /c/ProgramData/ssh/ssh_host_ed25519_key.pub; do
+  if [[ -r "$f" ]]; then
+    hostkey="[$host]:$port $(cut -d' ' -f1,2 "$f")"
+    break
+  fi
+done
 
-if [[ $(uname) = "Darwin" || $(uname) = "Linux" ]]; then
-    # Install a public key so we can login via SSH without a password.
-    if [[ -z "$SSH_PUBLIC_KEY" ]]; then
-        echo "Please set 'SSH_PUBLIC_KEY'"
-        exit 1
-    fi
-    chmod 700 "$HOME"/.ssh
-    echo "$SSH_PUBLIC_KEY" >> "$HOME"/.ssh/authorized_keys
-    chmod 600 "$HOME"/.ssh/authorized_keys
-    IDENTITY="-i ~\/.ssh\/ngrok"
-fi
+# The workflow uploads this file as an artifact for connect.sh, which can
+# download it while the job is still running (unlike logs and annotations).
+{
+  echo "ssh=$cmd"
+  echo "hostkey=$hostkey"
+} > tunnel.txt
+echo "$cmd"
 
-curl -o ngrok.zip "$PKG"
-$UNPACK ngrok.zip
-
-echo "### Start ngrok proxy for 22 port ###"
-
-rm -f .ngrok.log
-./ngrok$exe authtoken "$NGROK_TOKEN"
-./ngrok$exe tcp 22 --log ".ngrok.log" &
-
-sleep 10
-HAS_ERRORS=$(grep "command failed" < .ngrok.log)
-
-if [[ -z "$HAS_ERRORS" ]]; then
-  echo ""
-  echo "=========================================="
-  echo "To connect: $(grep -o -E "tcp://(.+)" < .ngrok.log | sed "s/tcp:\/\//ssh $IDENTITY $USER@/" | sed "s/:/ -p /")"
-  echo "=========================================="
-else
-  echo "$HAS_ERRORS"
-  exit 4
-fi
+{
+  echo "### Connect"
+  echo
+  echo '```'
+  echo "$cmd"
+  echo '```'
+  if [[ -n "$hostkey" ]]; then
+    echo
+    echo "Host key (connect.sh checks it for you):"
+    echo
+    echo '```'
+    echo "$hostkey"
+    echo '```'
+  fi
+  echo
+  echo "The tunnel stays open until the time you picked runs out, or until you cancel this run."
+} >> "$GITHUB_STEP_SUMMARY"
